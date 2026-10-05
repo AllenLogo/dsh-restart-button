@@ -29,10 +29,16 @@
  * plus the browser session cookie, so a non-loopback or cookie-less caller is
  * rejected before the handler runs.
  *
+ * Re-verified on DSH 0.2.0-rc.1: `ctx.connection.rpc.handle()` still mounts
+ * nothing from a plugin (the service-scoped `webServer` read fails the child
+ * fiber silently), so this hand-rolled fenced route remains the arrangement.
+ *
  * Restart semantics:
- *   - Under a supervisor (systemd sets INVOCATION_ID/JOURNAL_STREAM): plain
- *     `process.exit(0)` and let the supervisor relaunch (this host: the
- *     dsh-web systemd user unit, Restart=always, RestartSec=5). Never spawn a
+ *   - Under a supervisor (systemd sets INVOCATION_ID/JOURNAL_STREAM): SIGTERM
+ *     to self, then let the supervisor relaunch (this host: the dsh-web
+ *     systemd user unit, Restart=always, RestartSec=5). SIGTERM is what
+ *     `systemctl --user restart dsh-web` sends, and it is what runs the
+ *     launcher's graceful teardown — see `scheduleExit`. Never spawn a
  *     detached replacement here — it races the supervisor for the port and
  *     escapes its supervision.
  *   - Without a supervisor (bare terminal / `pnpm dev`): detached node helper

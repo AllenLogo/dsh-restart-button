@@ -29,10 +29,16 @@
  * plus the browser session cookie, so a non-loopback or cookie-less caller is
  * rejected before the handler runs.
  *
+ * Re-verified on DSH 0.2.0-rc.1: `ctx.connection.rpc.handle()` still mounts
+ * nothing from a plugin (the service-scoped `webServer` read fails the child
+ * fiber silently), so this hand-rolled fenced route remains the arrangement.
+ *
  * Restart semantics:
- *   - Under a supervisor (systemd sets INVOCATION_ID/JOURNAL_STREAM): plain
- *     `process.exit(0)` and let the supervisor relaunch (this host: the
- *     dsh-web systemd user unit, Restart=always, RestartSec=5). Never spawn a
+ *   - Under a supervisor (systemd sets INVOCATION_ID/JOURNAL_STREAM): SIGTERM
+ *     to self, then let the supervisor relaunch (this host: the dsh-web
+ *     systemd user unit, Restart=always, RestartSec=5). SIGTERM is what
+ *     `systemctl --user restart dsh-web` sends, and it is what runs the
+ *     launcher's graceful teardown — see `scheduleExit`. Never spawn a
  *     detached replacement here — it races the supervisor for the port and
  *     escapes its supervision.
  *   - Without a supervisor (bare terminal / `pnpm dev`): detached node helper
@@ -119,15 +125,37 @@ function servingPort(): number | null {
 }
 
 /**
- * Supervised restart: exit cleanly after the response has had a chance to
- * flush; the supervisor brings the host back. Equivalent official graceful
- * alternatives (SIGTERM → tree dispose → exit 0 via createProcessShutdown, or
- * ctx.appExit(0)) are noted but not used: a plain exit is deterministic and
- * the supervisor owns restart.
+ * Supervised restart: hand this process the very same SIGTERM a
+ * `systemctl --user restart dsh-web` would send, then let the supervisor
+ * bring the host back.
+ *
+ * `process.exit(0)` — what this used to do — is NOT graceful. It returns
+ * from the event loop on the spot, so the launcher's shutdown controller
+ * (`createProcessShutdown`, installed by dsh's profile boot) never reaches
+ * its `dispose()` step. That step is the whole teardown: it disposes the
+ * plugin tree, which is where the projection-cache checkpoints are taken at
+ * the live-to-cold moment and the open session logs get their final flush.
+ * The controller bounds it at PROCESS_SHUTDOWN_TIMEOUT_MS (5s) and then
+ * force-exits, so asking for it costs at most five extra seconds.
+ *
+ * Two things are observable when it is skipped, both seen on this host on
+ * 2026-09-16 22:02: the journal shows no `Stopping ...` line, only systemd's
+ * `Scheduled restart job, restart counter is at 1` (the signature of a main
+ * process that exited by itself), and the next boot re-folds session
+ * projections that a graceful stop would have checkpointed — 49 of 106
+ * records / 98MB of session logs on that occasion.
+ *
+ * A host with no SIGTERM handler is not a regression: the default action for
+ * SIGTERM terminates the process exactly as `process.exit(0)` did.
  */
-function scheduleExit(delayMs: number): { pid: number; delayMs: number } {
-  setTimeout(() => process.exit(0), delayMs)
-  return { pid: process.pid, delayMs }
+function scheduleExit(delayMs: number): { pid: number; delayMs: number; signal: 'SIGTERM' } {
+  setTimeout(() => {
+    // Written to stderr so `journalctl --user -u dsh-web` answers "did this
+    // restart take the graceful path?" after the fact.
+    process.stderr.write(`[dsh-restart-button] graceful restart: SIGTERM -> pid ${process.pid}\n`)
+    process.kill(process.pid, 'SIGTERM')
+  }, delayMs)
+  return { pid: process.pid, delayMs, signal: 'SIGTERM' }
 }
 
 /** Source of the detached helper that relaunches the host (supervisor-less). */
