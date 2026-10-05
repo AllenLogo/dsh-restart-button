@@ -88,7 +88,13 @@ export function RestartRow({ t, call, loopback }: RestartRowProps) {
         throw new Error(result.error?.message ?? 'restart rejected')
       }
       const previous = result.value.boot
-      const deadline = Date.now() + 60_000
+      // A graceful restart is slower than a hard one, on purpose: the host
+      // runs its teardown (plugin tree dispose, up to
+      // PROCESS_SHUTDOWN_TIMEOUT_MS = 5s) before the supervisor relaunches it
+      // (RestartSec=5, then ~13s to bind the port) — roughly 40s end to end
+      // on this host. The old 60s window left too little margin, and a
+      // timed-out row next to a host that came back fine reads as a failure.
+      const deadline = Date.now() + 120_000
       const poll = () => {
         call('status', {})
           .then((raw) => {
