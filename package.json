@@ -60,7 +60,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.4"
+    "@deepseek-ai/cordis": "^4.2.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.0.4",

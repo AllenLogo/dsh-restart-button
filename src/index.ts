@@ -22,16 +22,29 @@
  * that throw only fails the child fiber, leaving the plugin entry `active`
  * while the channel is silently absent. Passing `webServer` in the caller's
  * inject list does not help: the gated context is the service's, not the
- * caller's. `connection.requestRejection()` plus a `webServer` route is the
- * documented arrangement for a feature-owned Web route ("Apply Connection's
- * Host/Origin checks and browser authentication to another Web route") and the
- * fence it applies is the same one `/api` uses: trusted Host/Origin authority
- * plus the browser session cookie, so a non-loopback or cookie-less caller is
- * rejected before the handler runs.
+ * caller's. A `webServer` route owned by this plugin is therefore the
+ * arrangement.
  *
- * Re-verified on DSH 0.2.0-rc.1: `ctx.connection.rpc.handle()` still mounts
+ * Who applies the Host/Origin fence and the browser credential on that route
+ * changed under us, so the handler asks the host rather than assuming:
+ *   - DSH 0.2.3+ resolves the route's `auth` policy (default: `required`)
+ *     inside WebServer and passes the admitted Peer as the handler's third
+ *     argument. A handler that receives one is already past the fence.
+ *   - Older hosts call `(req, res)` and leave the fence to the plugin, which
+ *     reaches it through `connection.requestRejection(req)` (up to
+ *     0.2.2-rc.5) or `connection.admit(req)` (0.2.3+). See `legacyAdmission`.
+ *
+ * 0.3.0-rc.1 deleted `requestRejection` outright (upgrade guide
+ * `v0.2.2-rc.2/connection-page-peer`), and this route called it
+ * unconditionally: every request threw `TypeError: requestRejection is not a
+ * function`, which WebServer's per-request guard turned into a bare HTTP 400
+ * with no journal line, so the row read "restart failed" while nothing at all
+ * had been logged. The `typeof` probe in `legacyAdmission` is what keeps that
+ * from coming back on the next host.
+ *
+ * Re-verified on DSH 0.3.0-rc.1: `ctx.connection.rpc.handle()` still mounts
  * nothing from a plugin (the service-scoped `webServer` read fails the child
- * fiber silently), so this hand-rolled fenced route remains the arrangement.
+ * fiber silently), so this hand-rolled route remains the arrangement.
  *
  * Restart semantics:
  *   - Under a supervisor (systemd sets INVOCATION_ID/JOURNAL_STREAM): SIGTERM
@@ -89,20 +102,73 @@ type EndpointHandler = (endpoint: string, payload: unknown) => Promise<RpcResult
 interface WebRouteLike {
   kind: 'exact' | 'prefix'
   path: string
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+  /** Third argument: the Peer WebServer admitted for this route, on hosts that enforce auth. */
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>
 }
 
 interface WebServerLike {
   register(route: WebRouteLike): () => void
 }
 
+/**
+ * The two admission surfaces the Connection service has exposed. Both are
+ * optional: which one a host offers is exactly what this plugin must not
+ * assume, and a host that offers neither still reaches the handler (it simply
+ * never passes a Peer), so `legacyAdmission` refuses there instead of trusting.
+ */
 interface ConnectionLike {
-  requestRejection(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined
+  /** Up to 0.2.2-rc.5: 401 | 403 | undefined — the fence plus a credential check. */
+  requestRejection?(request: unknown): unknown
+  /** From 0.2.3: `{ peer }` on success, `{ rejection: status }` on refusal. */
+  admit?(request: unknown): unknown
 }
 
 interface HostContextLike {
   connection: ConnectionLike
   webServer: WebServerLike
+}
+
+/** A refusal this route understands. */
+type Rejection = 401 | 403 | 503
+
+/** Narrow one `requestRejection` answer to a status; anything else admitted. */
+function rejectionOf(answer: unknown): Rejection | undefined {
+  return answer === 401 || answer === 403 || answer === 503 ? answer : undefined
+}
+
+/**
+ * Apply the fence for a host that called this route as `(req, res)`.
+ *
+ * Two generations of the Connection service are reachable here, and the one
+ * this plugin was originally written against (`requestRejection`) is gone from
+ * 0.3.0 — calling it blind is what broke this route on the 0.3 upgrade. Probe
+ * both, newest first, and refuse when neither exists: this channel restarts
+ * the host, so an unverifiable caller is an assembly failure, not a guest.
+ * @param connection - the Connection service, structurally typed.
+ * @param request - the raw Node request.
+ * @returns the status to refuse with, or undefined when the request may run.
+ */
+function legacyAdmission(
+  connection: ConnectionLike | undefined,
+  request: IncomingMessage,
+): Rejection | undefined {
+  const requestRejection = connection?.requestRejection
+  if (typeof requestRejection === 'function') {
+    return rejectionOf(requestRejection.call(connection, request))
+  }
+  const admit = connection?.admit
+  if (typeof admit === 'function') {
+    const answer = admit.call(connection, request) as
+      | { rejection?: unknown; peer?: unknown }
+      | undefined
+    // `admit` answers `{ peer }` or `{ rejection }`; no answer at all means a
+    // service still initializing or already disposed — never an admission.
+    if (answer === undefined || answer === null) return 503
+    const rejection = rejectionOf(answer.rejection)
+    if (rejection !== undefined) return rejection
+    return answer.peer === undefined ? 403 : undefined
+  }
+  return 503
 }
 
 /** Whether the host is supervised (systemd sets both markers on its services). */
@@ -355,15 +421,26 @@ export function apply(ctx: Context): void {
       const route: WebRouteLike = {
         kind: 'prefix',
         path: CHANNEL,
-        handler: async (req, res) => {
-          // Same fence as the shared `/api` route: trusted Host/Origin
-          // authority plus the browser session cookie, applied before any
-          // request byte is decoded.
-          const rejection = host.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-            return
+        handler: async (req, res, peer) => {
+          // Same fence as the shared `/api` route — trusted Host/Origin
+          // authority plus the browser session cookie — but applied by
+          // whoever owns it on this host. From 0.2.3 the WebServer resolves
+          // the route's `auth` policy (default `required`) itself and hands
+          // the admitted Peer here, so a request arriving with one was
+          // already fenced before a single request byte was decoded.
+          if (peer === undefined) {
+            const rejection = legacyAdmission(host.connection, req)
+            if (rejection !== undefined) {
+              res.writeHead(rejection)
+              res.end(
+                rejection === 401
+                  ? 'unauthorized'
+                  : rejection === 503
+                    ? 'authentication unavailable'
+                    : 'forbidden',
+              )
+              return
+            }
           }
           await serveEndpoint(req, res, handler)
         },
